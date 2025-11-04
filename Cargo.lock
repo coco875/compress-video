@@ -651,7 +651,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "compress-video-ffmpeg"
+name = "compress-videos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
