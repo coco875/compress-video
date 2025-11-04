@@ -161,3 +161,11 @@ cython_debug/
 
 output/
 video/
+
+# Added by cargo
+
+/target
+
+ffmpeg-bin
+backup-video
+settings.json
