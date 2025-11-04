@@ -898,7 +898,7 @@ impl App {
                 text("• It will also keep subtitles and other audio tracks and chapters."),
                 vertical_space().height(10),
                 text("How It Works").size(20),
-                text("1. The application scans specified folders recursively for .mkv, .mp4, and .webm files"),
+                text("1. The application scans specified folders set in settings recursively for .mkv, .mp4, and .webm files"),
                 text("2. It checks if videos already have AV1 video and Opus audio codecs"),
                 text("3. Files without the correct codecs are listed for compression"),
                 text("4. During conversion:"),

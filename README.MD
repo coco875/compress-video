@@ -35,7 +35,7 @@ Need to have Rust and Cargo installed.
 
 ## How It Works
 
-1. The application scans specified folders recursively for `.mkv`, `.mp4`, and `.webm` files
+1. The application scans specified folders set in settings recursively for `.mkv`, `.mp4`, and `.webm` files
 2. It checks if videos already have AV1 video and Opus audio codecs
 3. Files without the correct codecs are listed for compression
 4. During conversion:
