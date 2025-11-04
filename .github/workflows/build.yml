@@ -16,7 +16,7 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: compress-videos-windows
-          path: target/x86_64-pc-windows-gnu/release/compress-videos
+          path: target/x86_64-pc-windows-gnu/release/compress-videos.exe
   build-linux:
     runs-on: ubuntu-22.04
     steps:
