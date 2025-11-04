@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use async_process::Command;
 use iced::Size;
 use iced::widget::{
-    button, center, checkbox, column, container, horizontal_space, mouse_area, opaque, row,
+    button, center, checkbox, column, container, mouse_area, opaque, row,
     scrollable, stack, text, text_input, vertical_space,
 };
 use iced::{Color, Element, Task};
@@ -379,22 +379,29 @@ enum Message {
     SetLimit(bool),
     UpdateNbConversions(usize),
     DownloadFFmpeg,
+    ProgressionDownloadFFmpeg,
     UpdateFFmpegPath(String),
+    ToggleTheme,
     Noop,
 }
 
+#[derive(PartialEq)]
 enum ModalState {
     None,
     Confirmation,
     Settings,
     Progression,
     FFMpegMissing,
+    ProgressionDownloadFFmpeg,
+    ErrorDownloadingFFmpeg,
+    FirstTime,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 struct SettingField {
     folders: Vec<String>,
     ffmpeg_path: Option<String>,
+    theme: Option<String>,
 }
 
 struct App {
@@ -405,14 +412,30 @@ struct App {
     progression_value: usize,
     limit: bool,
     nb_conversions: usize,
+    error_message: Option<String>,
 }
 
 impl Default for App {
     fn default() -> Self {
+        let mut initial_modal_state = ModalState::None;
         if std::path::Path::new(TMP_VIDEO_FILENAME).exists() {
             println!("A previous temporary file was found. Removing...");
             std::fs::remove_file(TMP_VIDEO_FILENAME)
                 .context("Failed to remove existing temporary file")
+                .unwrap();
+        }
+        if !std::path::Path::new("settings.json").exists() {
+            let default_settings = SettingField {
+                folders: vec![],
+                ffmpeg_path: None,
+                theme: None,
+            };
+            initial_modal_state = ModalState::FirstTime;
+            let json_settings = serde_json::to_string_pretty(&default_settings)
+                .context("Failed to serialize default settings")
+                .unwrap();
+            std::fs::write("settings.json", json_settings)
+                .context("Failed to write default settings.json")
                 .unwrap();
         }
         let json_settings = std::fs::read_to_string("settings.json")
@@ -430,18 +453,20 @@ impl Default for App {
                 settings.folders.clone(),
             ));
         }
+        
+        if initial_modal_state != ModalState::FirstTime && !has_ffmpeg_bool {
+            initial_modal_state = ModalState::FFMpegMissing;
+        }
+        
         Self {
             settings,
             files_not_compressed: files,
-            modal_state: if has_ffmpeg_bool {
-                ModalState::None
-            } else {
-                ModalState::FFMpegMissing
-            },
+            modal_state: initial_modal_state,
             new_folder_input: String::new(),
             progression_value: 0,
             limit: false,
             nb_conversions: 0,
+            error_message: None,
         }
     }
 }
@@ -449,6 +474,14 @@ impl Default for App {
 impl App {
     fn hide_modal(&mut self) {
         self.modal_state = ModalState::None;
+    }
+
+    fn theme(&self) -> iced::Theme {
+        match self.settings.theme.as_deref() {
+            Some("dark") => iced::Theme::Dark,
+            Some("light") => iced::Theme::Light,
+            _ => iced::Theme::default(),
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -465,6 +498,12 @@ impl App {
                 Task::none()
             }
             Message::HideModal => {
+                if matches!(self.modal_state, ModalState::FirstTime) {
+                    if has_ffmpeg(self.settings.ffmpeg_path.clone()) == false {
+                        self.modal_state = ModalState::FFMpegMissing;
+                        return Task::none();
+                    }
+                }
                 self.hide_modal();
                 Task::none()
             }
@@ -556,24 +595,36 @@ impl App {
                 self.nb_conversions = value;
                 Task::none()
             }
-            Message::DownloadFFmpeg => {
-                match download_ffmpeg() {
-                    Ok(_) => {
-                        self.settings.ffmpeg_path = Some("ffmpeg-bin".to_string());
-                        let json_settings = serde_json::to_string_pretty(&self.settings)
-                            .context("Failed to serialize settings")
-                            .unwrap();
-                        std::fs::write("settings.json", json_settings)
-                            .context("Failed to write settings.json")
-                            .unwrap();
-                        self.hide_modal();
-                        Task::done(Message::Refresh)
-                    }
-                    Err(e) => {
-                        println!("Failed to download FFmpeg: {:?}", e);
-                        Task::none()
-                    }
+            Message::ProgressionDownloadFFmpeg => match download_ffmpeg() {
+                Ok(_) => {
+                    self.settings.ffmpeg_path = Some("ffmpeg-bin".to_string());
+                    let json_settings = serde_json::to_string_pretty(&self.settings)
+                        .context("Failed to serialize settings")
+                        .unwrap();
+                    std::fs::write("settings.json", json_settings)
+                        .context("Failed to write settings.json")
+                        .unwrap();
+                    self.hide_modal();
+                    Task::done(Message::Refresh)
                 }
+                Err(e) => {
+                    println!("Failed to download FFmpeg: {:?}", e);
+                    self.modal_state = ModalState::ErrorDownloadingFFmpeg;
+                    self.error_message = Some(format!("Failed to download FFmpeg: {:?}", e));
+                    Task::none()
+                }
+            },
+            Message::DownloadFFmpeg => {
+                self.modal_state = ModalState::ProgressionDownloadFFmpeg;
+                Task::done(Message::ProgressionDownloadFFmpeg)
+            }
+            Message::ToggleTheme => {
+                self.settings.theme = if self.settings.theme == Some("dark".to_string()) {
+                    Some("light".to_string())
+                } else {
+                    Some("dark".to_string())
+                };
+                Task::none()
             }
             Message::Noop => Task::none(),
         }
@@ -600,12 +651,6 @@ impl App {
     fn generate_table_row(&self) -> Element<'_, Message> {
         let mut col_elem = column![].spacing(2);
         for (index, file) in self.files_not_compressed.iter().enumerate() {
-            let bg_color = if index % 2 == 0 {
-                Color::from_rgb(0.95, 0.95, 0.95)
-            } else {
-                Color::from_rgb(0.85, 0.9, 0.95)
-            };
-
             let row_item = container(
                 row![
                     text(&file.path).width(iced::Length::FillPortion(3)),
@@ -615,8 +660,20 @@ impl App {
                 .spacing(10),
             )
             .padding(5)
-            .style(move |_theme| container::Style {
-                background: Some(bg_color.into()),
+            .style(move |theme| container::Style {
+                background: Some(if theme == &iced::Theme::Dark {
+                    if index % 2 == 0 {
+                        Color::from_rgb(0.15, 0.15, 0.15).into()
+                    } else {
+                        Color::from_rgb(0.2, 0.2, 0.2).into()
+                    }
+                } else {
+                    if index % 2 == 0 {
+                        Color::from_rgb(0.95, 0.95, 0.95).into()
+                    } else {
+                        Color::from_rgb(0.85, 0.9, 0.95).into()
+                    }
+                }),
                 ..container::Style::default()
             });
 
@@ -630,7 +687,7 @@ impl App {
 
         let folders = self.settings.folders.clone();
         for (index, folder) in folders.iter().enumerate() {
-            let folder_text = folder.clone(); // Cloner pour éviter les problèmes de durée de vie
+            let folder_text = folder.clone();
             let folder_row = container(
                 row![
                     text(folder_text).width(iced::Length::Fill),
@@ -640,8 +697,12 @@ impl App {
                 .padding(5),
             )
             .padding(5)
-            .style(|_theme| container::Style {
-                background: Some(Color::from_rgb(0.9, 0.9, 0.9).into()),
+            .style(|theme| container::Style {
+                background: Some(if theme == &iced::Theme::Dark {
+                    Color::from_rgb(0.2, 0.2, 0.2).into()
+                } else {
+                    Color::from_rgb(0.9, 0.9, 0.9).into()
+                }),
                 ..container::Style::default()
             });
 
@@ -669,17 +730,38 @@ impl App {
                 )
                 .on_input(Message::UpdateFFmpegPath)
                 .width(iced::Length::Fill),
+                vertical_space().height(10),
+                row![
+                    text("Theme:"),
+                    button(if self.settings.theme == Some("dark".to_string()) {
+                        "Dark"
+                    } else {
+                        "Light"
+                    })
+                    .on_press(Message::ToggleTheme)
+                ]
+                .spacing(10),
                 row![
                     button("Apply").on_press(Message::ApplySettings),
                     button("Close")
                         .on_press(Message::CancelSettings)
-                        .style(|_theme, status| button::Style {
-                            background: Some(if status == button::Status::Pressed {
-                                Color::from_rgb(0.8, 0.8, 0.8).into()
-                            } else if status == button::Status::Hovered {
-                                Color::from_rgb(0.95, 0.95, 0.95).into()
+                        .style(|theme, status| button::Style {
+                            background: Some(if theme == &iced::Theme::Dark {
+                                if status == button::Status::Pressed {
+                                    Color::from_rgb(0.2, 0.2, 0.2).into()
+                                } else if status == button::Status::Hovered {
+                                    Color::from_rgb(0.3, 0.3, 0.3).into()
+                                } else {
+                                    Color::from_rgb(0.25, 0.25, 0.25).into()
+                                }
                             } else {
-                                Color::from_rgb(0.9, 0.9, 0.9).into()
+                                if status == button::Status::Pressed {
+                                    Color::from_rgb(0.8, 0.8, 0.8).into()
+                                } else if status == button::Status::Hovered {
+                                    Color::from_rgb(0.95, 0.95, 0.95).into()
+                                } else {
+                                    Color::from_rgb(0.9, 0.9, 0.9).into()
+                                }
                             }),
                             ..button::Style::default()
                         })
@@ -701,13 +783,23 @@ impl App {
                 row![
                     button(text("OK")).on_press(end_event),
                     button(text("Cancel"))
-                        .style(|_theme, status| button::Style {
-                            background: Some(if status == button::Status::Pressed {
-                                Color::from_rgb(0.8, 0.8, 0.8).into()
-                            } else if status == button::Status::Hovered {
-                                Color::from_rgb(0.95, 0.95, 0.95).into()
+                        .style(|theme, status| button::Style {
+                            background: Some(if theme == &iced::Theme::Dark {
+                                if status == button::Status::Pressed {
+                                    Color::from_rgb(0.2, 0.2, 0.2).into()
+                                } else if status == button::Status::Hovered {
+                                    Color::from_rgb(0.3, 0.3, 0.3).into()
+                                } else {
+                                    Color::from_rgb(0.25, 0.25, 0.25).into()
+                                }
                             } else {
-                                Color::from_rgb(0.9, 0.9, 0.9).into()
+                                if status == button::Status::Pressed {
+                                    Color::from_rgb(0.8, 0.8, 0.8).into()
+                                } else if status == button::Status::Hovered {
+                                    Color::from_rgb(0.95, 0.95, 0.95).into()
+                                } else {
+                                    Color::from_rgb(0.9, 0.9, 0.9).into()
+                                }
                             }),
                             ..button::Style::default()
                         })
@@ -744,6 +836,42 @@ impl App {
         content.into()
     }
 
+    fn generate_progression_ffmpeg_download_modal(&self) -> Element<'static, Message> {
+        let content = container(column![text("Downloading FFmpeg and FFprobe..."),].padding(10))
+            .style(container::rounded_box);
+
+        content.into()
+    }
+
+    fn generate_error_downloading_ffmpeg_modal(&self) -> Element<'static, Message> {
+        if let Some(error_message) = &self.error_message {
+            let content = container(
+                column![
+                    text("An error occurred while downloading FFmpeg and FFprobe."),
+                    text(error_message.clone()),
+                    text("Please try to download it manually and set the path in the settings."),
+                    button("Close").on_press(Message::HideModal)
+                ]
+                .padding(10),
+            )
+            .style(container::rounded_box);
+
+            content.into()
+        } else {
+            let content = container(
+                column![
+                    text("An error occurred while downloading FFmpeg and FFprobe."),
+                    text("Please try to download it manually and set the path in the settings."),
+                    button("Close").on_press(Message::HideModal)
+                ]
+                .padding(10),
+            )
+            .style(container::rounded_box);
+
+            content.into()
+        }
+    }
+
     fn generate_ffmpeg_missing_modal() -> Element<'static, Message> {
         let content = container(
             column![
@@ -754,6 +882,37 @@ impl App {
             ]
             .padding(10),
         )
+        .style(container::rounded_box);
+
+        content.into()
+    }
+
+    fn generate_first_time_modal() -> Element<'static, Message> {
+        let content = container(
+            column![
+                text("Welcome to Video Compressor!").size(24),
+                vertical_space().height(10),
+                text("Usage Notes").size(20),
+                text("• It will replace original file with mkv file in all cases, this file can be read with VLC but some players can have trouble."),
+                text("• It should conserve most of the quality."),
+                text("• It will also keep subtitles and other audio tracks and chapters."),
+                vertical_space().height(10),
+                text("How It Works").size(20),
+                text("1. The application scans specified folders recursively for .mkv, .mp4, and .webm files"),
+                text("2. It checks if videos already have AV1 video and Opus audio codecs"),
+                text("3. Files without the correct codecs are listed for compression"),
+                text("4. During conversion:"),
+                text("   • A temporary file is created during compression"),
+                text("   • The file is then copied to ensure integrity"),
+                text("   • For .mp4 and .webm files, a new .mkv file is created"),
+                text("   • Original files are replaced (for .mkv) or removed (for .mp4/.webm)"),
+                vertical_space().height(10),
+                button("Got it!").on_press(Message::HideModal)
+            ]
+            .spacing(5)
+            .padding(20),
+        )
+        .width(700)
         .style(container::rounded_box);
 
         content.into()
@@ -810,13 +969,29 @@ impl App {
                 App::generate_ffmpeg_missing_modal(),
                 Message::HideModal,
             ),
+            ModalState::ProgressionDownloadFFmpeg => modal(
+                content,
+                self.generate_progression_ffmpeg_download_modal(),
+                Message::Noop,
+            ),
+            ModalState::ErrorDownloadingFFmpeg => modal(
+                content,
+                self.generate_error_downloading_ffmpeg_modal(),
+                Message::HideModal,
+            ),
+            ModalState::FirstTime => modal(
+                content,
+                App::generate_first_time_modal(),
+                Message::Noop,
+            ),
         }
     }
 }
 
 fn main() -> Result<()> {
     Ok(
-        iced::application("FFmpeg Compressor", App::update, App::view)
+        iced::application("Video Compressor", App::update, App::view)
+            .theme(App::theme)
             .window(iced::window::Settings {
                 size: Size {
                     width: 800.0,
