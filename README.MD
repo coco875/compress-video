@@ -44,6 +44,9 @@ Need to have Rust and Cargo installed.
    - For `.mp4` and `.webm` files, a new `.mkv` file is created
    - Original files are replaced (for `.mkv`) or removed (for `.mp4`/`.webm`)
 
+## Technical Details
+Use [av1](https://en.wikipedia.org/wiki/AV1) and opus because they provide good compression and quality balance. AV1 have been made by Alliance for Open Media, a consortium of tech companies aiming to create open, royalty-free video codecs. So it have wide support and good performance. [Opus](https://en.wikipedia.org/wiki/Opus_(audio_format)) is a versatile audio codec known for its high efficiency and low latency, making it ideal for streaming and real-time applications. It's the codec use in Ogg files. with this two codecs I achieve to compress [Big Buck Bunny 720p from blender](https://video.blender.org/w/bf1f3fb5-b119-4f9f-9930-8e20e892b898) from 105,7 Mib to 61,9 Mib with almost no quality loss. Of course results may vary depending on the source video.
+
 ## License
 
 This project is open source and available under the MIT License.
