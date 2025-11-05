@@ -285,8 +285,8 @@ async fn get_video_files_uncompressed(
 }
 
 /// Copy video and audio streams, it fix some corrupted/weird files
-async fn copy_video(input_path: &str, output_path: &str, force: bool) -> Result<()> {
-    let mut cmd = Command::new("ffmpeg");
+async fn copy_video(ffmpeg_path_bin: Option<String>,input_path: &str, output_path: &str, force: bool) -> Result<()> {
+    let mut cmd = Command::new(ffmpeg_path(ffmpeg_path_bin.clone()));
 
     if force {
         cmd.arg("-y");
@@ -308,8 +308,8 @@ async fn copy_video(input_path: &str, output_path: &str, force: bool) -> Result<
     }
 }
 
-async fn compress_video(input_path: &str, output_path: &str, force: bool) -> Result<()> {
-    let mut cmd = Command::new("ffmpeg");
+async fn compress_video(ffmpeg_path_bin: Option<String>, input_path: &str, output_path: &str, force: bool) -> Result<()> {
+    let mut cmd = Command::new(ffmpeg_path(ffmpeg_path_bin.clone()));
 
     if force {
         cmd.arg("-y");
@@ -345,7 +345,7 @@ async fn compress_video(input_path: &str, output_path: &str, force: bool) -> Res
     }
 }
 
-async fn convert_video_file(file: FileInfo) -> Result<()> {
+async fn convert_video_file(ffmpeg_path_bin: Option<String>, file: FileInfo) -> Result<()> {
     let temp_output = TMP_VIDEO_FILENAME;
     let mut output_path = file.path.clone();
     let path = std::path::Path::new(&file.path);
@@ -354,8 +354,8 @@ async fn convert_video_file(file: FileInfo) -> Result<()> {
         output_path = format!("{}.mkv", file.path);
         new_file = true;
     }
-    compress_video(&file.path, temp_output, true).await?;
-    copy_video(temp_output, &output_path, true).await?;
+    compress_video(ffmpeg_path_bin.clone(), &file.path, temp_output, true).await?;
+    copy_video(ffmpeg_path_bin.clone(), temp_output, &output_path, true).await?;
     std::fs::remove_file(temp_output).context("Failed to remove temporary file")?;
     if new_file {
         std::fs::remove_file(&file.path).context("Failed to remove original file")?;
@@ -579,9 +579,10 @@ impl App {
                     return Task::done(Message::Refresh);
                 }
                 let file = self.files_not_compressed.get(index).unwrap().clone();
+                let ffmpeg_path_clone = self.settings.ffmpeg_path.clone();
                 Task::perform(
                     async move {
-                        convert_video_file(file).await.unwrap();
+                        convert_video_file(ffmpeg_path_clone, file).await.unwrap();
                         index + 1
                     },
                     Message::ConvertModal,
