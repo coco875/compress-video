@@ -2,10 +2,11 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use async_process::Command;
+use async_stream::stream;
 use iced::Size;
 use iced::widget::{
-    button, center, checkbox, column, container, mouse_area, opaque, row,
-    scrollable, stack, text, text_input, vertical_space,
+    button, center, checkbox, column, container, mouse_area, opaque, row, scrollable, stack, text,
+    text_input, vertical_space,
 };
 use iced::{Color, Element, Task};
 use iced_aw::number_input;
@@ -14,6 +15,7 @@ use serde_json;
 use walkdir::WalkDir;
 
 const TMP_VIDEO_FILENAME: &str = "tmp_compressed_video.mkv";
+const TMP_VIDEO_FILENAME_ALL: &str = "tmp_compressed_video_all.mkv";
 
 fn ffprobe_path(ffmpeg_path_bin: Option<String>) -> String {
     if let Some(bin_path) = ffmpeg_path_bin {
@@ -242,50 +244,54 @@ fn download_ffmpeg() -> Result<()> {
     Ok(())
 }
 
-async fn get_video_files_uncompressed(
-    ffmpeg_path_bin: Option<String>,
-    folders: Vec<String>,
-) -> Vec<FileInfo> {
-    if has_ffmpeg_async(ffmpeg_path_bin.clone()).await == false {
-        return Vec::new();
-    }
-    let mut files = Vec::new();
+fn get_video_files_uncompressed_stream(ffmpeg_path_bin: Option<String>,
+    folders: Vec<String>,) -> impl futures::stream::Stream<Item = FileInfo> {
+    stream! {
+        if has_ffmpeg_async(ffmpeg_path_bin.clone()).await == false {
+            return;
+        }
 
-    for folder in folders {
-        for path in WalkDir::new(folder)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .map(|entry| entry.into_path())
-            .filter(|path| {
-                path.is_file()
-                    && ["mkv", "mp4", "webm"]
-                        .contains(&path.extension().and_then(|s| s.to_str()).unwrap_or(""))
-            })
-        {
-            let input_path = path.to_str().unwrap();
-            let has_video = has_correct_video_codec(ffmpeg_path_bin.clone(), input_path, "av1")
-                .await
-                .unwrap();
-            let has_audio = has_correct_audio_codec(ffmpeg_path_bin.clone(), input_path, "opus")
-                .await
-                .unwrap();
-            if has_video && has_audio {
-                continue;
-            } else {
-                let metadata = std::fs::metadata(&path).unwrap();
-                files.push(FileInfo {
-                    path: input_path.to_string(),
-                    size: metadata.len(),
-                });
+        for folder in folders {
+            for path in WalkDir::new(folder)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .map(|entry| entry.into_path())
+                .filter(|path| {
+                    path.is_file()
+                        && ["mkv", "mp4", "webm"]
+                            .contains(&path.extension().and_then(|s| s.to_str()).unwrap_or(""))
+                })
+            {
+                let input_path = path.to_str().unwrap();
+                let has_video = has_correct_video_codec(ffmpeg_path_bin.clone(), input_path, "av1")
+                    .await
+                    .unwrap();
+                let has_audio = has_correct_audio_codec(ffmpeg_path_bin.clone(), input_path, "opus")
+                    .await
+                    .unwrap();
+                if has_video && has_audio {
+                    continue;
+                } else {
+                    let metadata = std::fs::metadata(&path).unwrap();
+                    yield FileInfo {
+                        path: input_path.to_string(),
+                        size: metadata.len(),
+                    };
+                }
             }
         }
+        return;
     }
-
-    files
 }
 
 /// Copy video and audio streams, it fix some corrupted/weird files
-async fn copy_video(ffmpeg_path_bin: Option<String>,input_path: &str, output_path: &str, force: bool) -> Result<()> {
+async fn copy_video(
+    ffmpeg_path_bin: Option<String>,
+    input_path: &str,
+    original_path: &str,
+    output_path: &str,
+    force: bool,
+) -> Result<()> {
     let mut cmd = Command::new(ffmpeg_path(ffmpeg_path_bin.clone()));
 
     if force {
@@ -294,10 +300,20 @@ async fn copy_video(ffmpeg_path_bin: Option<String>,input_path: &str, output_pat
 
     cmd.arg("-i")
         .arg(input_path)
+        .arg("-i")
+        .arg(original_path)
         .arg("-c")
         .arg("copy")
         .arg("-map")
         .arg("0")
+        .arg("-map")
+        .arg("1:v?")
+        .arg("-map")
+        .arg("-1:V")
+        .arg("-map")
+        .arg("1:t?")
+        .arg("-map")
+        .arg("1:d?")
         .arg(output_path);
     let status = cmd.status().await.context("error executing ffmpeg")?;
 
@@ -308,7 +324,12 @@ async fn copy_video(ffmpeg_path_bin: Option<String>,input_path: &str, output_pat
     }
 }
 
-async fn compress_video(ffmpeg_path_bin: Option<String>, input_path: &str, output_path: &str, force: bool) -> Result<()> {
+async fn compress_video(
+    ffmpeg_path_bin: Option<String>,
+    input_path: &str,
+    output_path: &str,
+    force: bool,
+) -> Result<()> {
     let mut cmd = Command::new(ffmpeg_path(ffmpeg_path_bin.clone()));
 
     if force {
@@ -335,6 +356,10 @@ async fn compress_video(ffmpeg_path_bin: Option<String>, input_path: &str, outpu
         .arg("-v")
         .arg("-map")
         .arg("V")
+        .arg("-map")
+        .arg("-t")
+        .arg("-map")
+        .arg("-d")
         .arg(output_path);
     let status = cmd.status().await.context("error executing ffmpeg")?;
 
@@ -346,7 +371,6 @@ async fn compress_video(ffmpeg_path_bin: Option<String>, input_path: &str, outpu
 }
 
 async fn convert_video_file(ffmpeg_path_bin: Option<String>, file: FileInfo) -> Result<()> {
-    let temp_output = TMP_VIDEO_FILENAME;
     let mut output_path = file.path.clone();
     let path = std::path::Path::new(&file.path);
     let mut new_file = false;
@@ -354,9 +378,25 @@ async fn convert_video_file(ffmpeg_path_bin: Option<String>, file: FileInfo) -> 
         output_path = format!("{}.mkv", file.path);
         new_file = true;
     }
-    compress_video(ffmpeg_path_bin.clone(), &file.path, temp_output, true).await?;
-    copy_video(ffmpeg_path_bin.clone(), temp_output, &output_path, true).await?;
-    std::fs::remove_file(temp_output).context("Failed to remove temporary file")?;
+    compress_video(
+        ffmpeg_path_bin.clone(),
+        &file.path,
+        TMP_VIDEO_FILENAME,
+        true,
+    )
+    .await?;
+    copy_video(
+        ffmpeg_path_bin.clone(),
+        TMP_VIDEO_FILENAME,
+        &file.path,
+        TMP_VIDEO_FILENAME_ALL,
+        true,
+    )
+    .await?;
+    std::fs::copy(TMP_VIDEO_FILENAME_ALL, &output_path)
+        .context("Failed to copy temporary file to output path")?;
+    std::fs::remove_file(TMP_VIDEO_FILENAME).context("Failed to remove temporary file")?;
+    std::fs::remove_file(TMP_VIDEO_FILENAME_ALL).context("Failed to remove temporary file")?;
     if new_file {
         std::fs::remove_file(&file.path).context("Failed to remove original file")?;
     }
@@ -368,7 +408,7 @@ enum Message {
     Refresh,
     ShowConfirmationModal,
     HideModal,
-    UpdatedFiles(Vec<FileInfo>),
+    AddFile(FileInfo),
     ShowSettingsModal,
     ApplySettings,
     CancelSettings,
@@ -382,6 +422,7 @@ enum Message {
     ProgressionDownloadFFmpeg,
     UpdateFFmpegPath(String),
     ToggleTheme,
+    ErrorFFmpeg(String),
     Noop,
 }
 
@@ -393,7 +434,7 @@ enum ModalState {
     Progression,
     FFMpegMissing,
     ProgressionDownloadFFmpeg,
-    ErrorDownloadingFFmpeg,
+    ErrorFFmpeg,
     FirstTime,
 }
 
@@ -424,6 +465,12 @@ impl Default for App {
                 .context("Failed to remove existing temporary file")
                 .unwrap();
         }
+        if std::path::Path::new(TMP_VIDEO_FILENAME_ALL).exists() {
+            println!("A previous temporary non-codec file was found. Removing...");
+            std::fs::remove_file(TMP_VIDEO_FILENAME_ALL)
+                .context("Failed to remove existing temporary non-codec file")
+                .unwrap();
+        }
         if !std::path::Path::new("settings.json").exists() {
             let default_settings = SettingField {
                 folders: vec![],
@@ -446,18 +493,12 @@ impl Default for App {
             .unwrap();
 
         let has_ffmpeg_bool = has_ffmpeg(settings.ffmpeg_path.clone());
-        let mut files = Vec::new();
-        if has_ffmpeg_bool {
-            files = futures::executor::block_on(get_video_files_uncompressed(
-                settings.ffmpeg_path.clone(),
-                settings.folders.clone(),
-            ));
-        }
-        
+        let files = Vec::new();
+
         if initial_modal_state != ModalState::FirstTime && !has_ffmpeg_bool {
             initial_modal_state = ModalState::FFMpegMissing;
         }
-        
+
         Self {
             settings,
             files_not_compressed: files,
@@ -486,13 +527,23 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Refresh => Task::perform(
-                get_video_files_uncompressed(
+            Message::Refresh => {
+                self.files_not_compressed.clear();
+                Task::run(
+                // FileNotCompressedStream::new(
+                //     self.settings.ffmpeg_path.clone(),
+                //     self.settings.folders.clone(),
+                // ),
+                get_video_files_uncompressed_stream(
                     self.settings.ffmpeg_path.clone(),
                     self.settings.folders.clone(),
                 ),
-                Message::UpdatedFiles,
-            ),
+                // get_video_files_uncompressed(
+                //     self.settings.ffmpeg_path.clone(),
+                //     self.settings.folders.clone(),
+                // ),
+                Message::AddFile,
+            )},
             Message::ShowConfirmationModal => {
                 self.modal_state = ModalState::Confirmation;
                 Task::none()
@@ -507,8 +558,8 @@ impl App {
                 self.hide_modal();
                 Task::none()
             }
-            Message::UpdatedFiles(files) => {
-                self.files_not_compressed = files;
+            Message::AddFile(file) => {
+                self.files_not_compressed.push(file);
                 Task::none()
             }
             Message::ShowSettingsModal => {
@@ -580,12 +631,19 @@ impl App {
                 }
                 let file = self.files_not_compressed.get(index).unwrap().clone();
                 let ffmpeg_path_clone = self.settings.ffmpeg_path.clone();
+                let next_index = index + 1;
                 Task::perform(
-                    async move {
-                        convert_video_file(ffmpeg_path_clone, file).await.unwrap();
-                        index + 1
+                    async move { convert_video_file(ffmpeg_path_clone, file).await },
+                    move |result| match result {
+                        Ok(_) => Message::ConvertModal(next_index),
+                        Err(e) => {
+                            println!("Error during conversion: {:?}", e);
+                            Message::ErrorFFmpeg(format!(
+                                "Error during conversion of file: {:?}",
+                                e
+                            ))
+                        }
                     },
-                    Message::ConvertModal,
                 )
             }
             Message::SetLimit(value) => {
@@ -610,9 +668,10 @@ impl App {
                 }
                 Err(e) => {
                     println!("Failed to download FFmpeg: {:?}", e);
-                    self.modal_state = ModalState::ErrorDownloadingFFmpeg;
-                    self.error_message = Some(format!("Failed to download FFmpeg: {:?}", e));
-                    Task::none()
+                    Task::done(Message::ErrorFFmpeg(format!(
+                        "Failed to download FFmpeg: {:?}",
+                        e
+                    )))
                 }
             },
             Message::DownloadFFmpeg => {
@@ -625,6 +684,11 @@ impl App {
                 } else {
                     Some("dark".to_string())
                 };
+                Task::none()
+            }
+            Message::ErrorFFmpeg(msg) => {
+                self.error_message = Some(msg);
+                self.modal_state = ModalState::ErrorFFmpeg;
                 Task::none()
             }
             Message::Noop => Task::none(),
@@ -844,13 +908,12 @@ impl App {
         content.into()
     }
 
-    fn generate_error_downloading_ffmpeg_modal(&self) -> Element<'static, Message> {
+    fn generate_error_ffmpeg_modal(&self) -> Element<'static, Message> {
         if let Some(error_message) = &self.error_message {
             let content = container(
                 column![
-                    text("An error occurred while downloading FFmpeg and FFprobe."),
+                    text("An error occurred with FFmpeg or FFprobe."),
                     text(error_message.clone()),
-                    text("Please try to download it manually and set the path in the settings."),
                     button("Close").on_press(Message::HideModal)
                 ]
                 .padding(10),
@@ -945,7 +1008,7 @@ impl App {
                 row_
             },
             App::generate_table_header(),
-            scrollable(self.generate_table_row()),
+            scrollable(self.generate_table_row()).height(400),
             button("Convert").on_press(Message::ShowConfirmationModal),
             vertical_space(),
         ]
@@ -975,16 +1038,14 @@ impl App {
                 self.generate_progression_ffmpeg_download_modal(),
                 Message::Noop,
             ),
-            ModalState::ErrorDownloadingFFmpeg => modal(
+            ModalState::ErrorFFmpeg => modal(
                 content,
-                self.generate_error_downloading_ffmpeg_modal(),
+                self.generate_error_ffmpeg_modal(),
                 Message::HideModal,
             ),
-            ModalState::FirstTime => modal(
-                content,
-                App::generate_first_time_modal(),
-                Message::Noop,
-            ),
+            ModalState::FirstTime => {
+                modal(content, App::generate_first_time_modal(), Message::Noop)
+            }
         }
     }
 }
@@ -1001,7 +1062,9 @@ fn main() -> Result<()> {
                 resizable: false,
                 ..iced::window::Settings::default()
             })
-            .run()?,
+            .run_with(|| {
+                (App::default(), Task::done(Message::Refresh))
+            })?,
     )
 }
 
