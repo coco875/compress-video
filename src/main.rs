@@ -57,6 +57,8 @@ impl FileInfo {
     }
 }
 
+const CODEC_TO_IGNORE: &[&str] = &["mjpeg", "png", "gif"];
+
 async fn has_correct_codec(
     ffmpeg_path_bin: Option<String>,
     file_path: &str,
@@ -85,7 +87,7 @@ async fn has_correct_codec(
         .split("\n")
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    Ok(list_codecs.iter().all(|c| c == &expected_codec))
+    Ok(list_codecs.iter().filter(|c| !CODEC_TO_IGNORE.contains(c)).all(|c| c == &expected_codec))
 }
 
 async fn has_correct_video_codec(
