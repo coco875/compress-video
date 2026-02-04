@@ -271,10 +271,10 @@ fn get_video_files_uncompressed_stream(
                 let input_path = path.to_str().unwrap();
                 let has_video = has_correct_video_codec(ffmpeg_path_bin.clone(), input_path, "av1")
                     .await
-                    .unwrap();
+                    .unwrap_or_else(|_| panic!("error get video info of {input_path}"));
                 let has_audio = has_correct_audio_codec(ffmpeg_path_bin.clone(), input_path, "opus")
                     .await
-                    .unwrap();
+                    .unwrap_or_else(|_| panic!("error get audio info of {input_path}"));
                 if has_video && has_audio {
                     continue;
                 } else {
