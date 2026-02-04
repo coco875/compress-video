@@ -11,7 +11,6 @@ use iced::widget::{
 use iced::{Color, Element, Task};
 use iced_aw::number_input;
 use serde::{Deserialize, Serialize};
-use serde_json;
 use walkdir::WalkDir;
 
 const TMP_VIDEO_FILENAME: &str = "tmp_compressed_video.mkv";
@@ -87,7 +86,10 @@ async fn has_correct_codec(
         .split("\n")
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    Ok(list_codecs.iter().filter(|c| !CODEC_TO_IGNORE.contains(c)).all(|c| c == &expected_codec))
+    Ok(list_codecs
+        .iter()
+        .filter(|c| !CODEC_TO_IGNORE.contains(c))
+        .all(|c| c == &expected_codec))
 }
 
 async fn has_correct_video_codec(
@@ -246,10 +248,12 @@ fn download_ffmpeg() -> Result<()> {
     Ok(())
 }
 
-fn get_video_files_uncompressed_stream(ffmpeg_path_bin: Option<String>,
-    folders: Vec<String>,) -> impl futures::stream::Stream<Item = FileInfo> {
+fn get_video_files_uncompressed_stream(
+    ffmpeg_path_bin: Option<String>,
+    folders: Vec<String>,
+) -> impl futures::stream::Stream<Item = FileInfo> {
     stream! {
-        if has_ffmpeg_async(ffmpeg_path_bin.clone()).await == false {
+        if !has_ffmpeg_async(ffmpeg_path_bin.clone()).await {
             return;
         }
 
@@ -532,30 +536,31 @@ impl App {
             Message::Refresh => {
                 self.files_not_compressed.clear();
                 Task::run(
-                // FileNotCompressedStream::new(
-                //     self.settings.ffmpeg_path.clone(),
-                //     self.settings.folders.clone(),
-                // ),
-                get_video_files_uncompressed_stream(
-                    self.settings.ffmpeg_path.clone(),
-                    self.settings.folders.clone(),
-                ),
-                // get_video_files_uncompressed(
-                //     self.settings.ffmpeg_path.clone(),
-                //     self.settings.folders.clone(),
-                // ),
-                Message::AddFile,
-            )},
+                    // FileNotCompressedStream::new(
+                    //     self.settings.ffmpeg_path.clone(),
+                    //     self.settings.folders.clone(),
+                    // ),
+                    get_video_files_uncompressed_stream(
+                        self.settings.ffmpeg_path.clone(),
+                        self.settings.folders.clone(),
+                    ),
+                    // get_video_files_uncompressed(
+                    //     self.settings.ffmpeg_path.clone(),
+                    //     self.settings.folders.clone(),
+                    // ),
+                    Message::AddFile,
+                )
+            }
             Message::ShowConfirmationModal => {
                 self.modal_state = ModalState::Confirmation;
                 Task::none()
             }
             Message::HideModal => {
-                if matches!(self.modal_state, ModalState::FirstTime) {
-                    if has_ffmpeg(self.settings.ffmpeg_path.clone()) == false {
-                        self.modal_state = ModalState::FFMpegMissing;
-                        return Task::none();
-                    }
+                if matches!(self.modal_state, ModalState::FirstTime)
+                    && !has_ffmpeg(self.settings.ffmpeg_path.clone())
+                {
+                    self.modal_state = ModalState::FFMpegMissing;
+                    return Task::none();
                 }
                 self.hide_modal();
                 Task::none()
@@ -602,7 +607,7 @@ impl App {
                     .context("Failed to write settings.json")
                     .unwrap();
                 self.hide_modal();
-                if has_ffmpeg(self.settings.ffmpeg_path.clone()) == false {
+                if !has_ffmpeg(self.settings.ffmpeg_path.clone()) {
                     self.modal_state = ModalState::FFMpegMissing;
                 }
                 Task::done(Message::Refresh)
@@ -1064,9 +1069,7 @@ fn main() -> Result<()> {
                 resizable: false,
                 ..iced::window::Settings::default()
             })
-            .run_with(|| {
-                (App::default(), Task::done(Message::Refresh))
-            })?,
+            .run_with(|| (App::default(), Task::done(Message::Refresh)))?,
     )
 }
 
