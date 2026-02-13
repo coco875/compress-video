@@ -1,0 +1,32 @@
+name: Build
+
+on: [push, pull_request]
+
+jobs:
+  build-windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: build
+        run: |
+          sudo apt-get install gcc-mingw-w64
+          rustup target add x86_64-pc-windows-gnu
+          cargo build --release --target x86_64-pc-windows-gnu
+      - name: upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: compress-videos-windows
+          path: target/x86_64-pc-windows-gnu/release/compress-videos.exe
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: build
+        run: |
+          rustup target add x86_64-unknown-linux-gnu
+          cargo build --release --target x86_64-unknown-linux-gnu
+      - name: upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: compress-videos-linux
+          path: target/x86_64-unknown-linux-gnu/release/compress-videos
