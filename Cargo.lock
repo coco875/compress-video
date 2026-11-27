@@ -687,6 +687,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tar",
+ "tempfile",
  "walkdir",
  "xz2",
  "zip",

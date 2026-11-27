@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use async_process::Command;
@@ -13,8 +14,105 @@ use iced_aw::number_input;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-const TMP_VIDEO_FILENAME: &str = "tmp_compressed_video.mkv";
-const TMP_VIDEO_FILENAME_ALL: &str = "tmp_compressed_video_all.mkv";
+struct TargetCodec {
+    name: &'static str,
+    label: &'static str,
+    old_labels: &'static [&'static str],
+}
+
+const VIDEO_CODEC: TargetCodec = TargetCodec {
+    name: "av1",
+    label: "AV1",
+    old_labels: &[
+        "avc", "avc1", "divx", "h.264", "h.265", "h.266", "h264", "h265", "h266", "hevc", "hev1",
+        "hvc1", "mpeg-2", "mpeg-4", "mpeg2", "mpeg4", "vc-1", "vc1", "vp8", "vp9", "vvc", "x264",
+        "x265", "xvid",
+    ],
+};
+
+const AUDIO_CODEC: TargetCodec = TargetCodec {
+    name: "opus",
+    label: "Opus",
+    old_labels: &[
+        "aac",
+        "aac-lc",
+        "aaclc",
+        "ac-3",
+        "ac3",
+        "alac",
+        "dd+",
+        "ddp",
+        "dts",
+        "dts-hd",
+        "dts-hd ma",
+        "dts-hd.ma",
+        "dtshd",
+        "e-ac-3",
+        "eac3",
+        "ec3",
+        "flac",
+        "he-aac",
+        "heaac",
+        "mp2",
+        "mp3",
+        "pcm",
+        "truehd",
+        "vorbis",
+        "wavpack",
+    ],
+};
+
+fn label_boundary(character: Option<char>) -> bool {
+    character.is_none_or(|character| !character.is_alphanumeric())
+}
+
+fn rename_codec_labels<'a>(
+    text: &str,
+    target: &TargetCodec,
+    source_codecs: impl Iterator<Item = &'a str> + Clone,
+) -> Option<String> {
+    let lowercase = text.to_ascii_lowercase();
+    let mut renamed = String::new();
+    let mut last_end = 0;
+    for (start, character) in lowercase.char_indices() {
+        if start < last_end
+            || !character.is_ascii_alphanumeric()
+            || !label_boundary(lowercase[..start].chars().next_back())
+        {
+            continue;
+        }
+
+        let matching_label = target
+            .old_labels
+            .iter()
+            .copied()
+            .chain(source_codecs.clone())
+            .filter(|label| !label.is_empty() && *label != target.name)
+            .filter(|label| {
+                lowercase[start..].strip_prefix(*label).is_some_and(|rest| {
+                    label_boundary(rest.chars().next())
+                        || (target.name == AUDIO_CODEC.name
+                            && ["2.0", "5.1", "7.1"].iter().any(|&channels| {
+                                rest.strip_prefix(channels)
+                                    .is_some_and(|rest| label_boundary(rest.chars().next()))
+                            }))
+                })
+            })
+            .max_by_key(|label| label.len());
+
+        if let Some(label) = matching_label {
+            renamed.push_str(&text[last_end..start]);
+            renamed.push_str(target.label);
+            last_end = start + label.len();
+        }
+    }
+
+    if last_end == 0 {
+        return None;
+    }
+    renamed.push_str(&text[last_end..]);
+    Some(renamed)
+}
 
 fn ffprobe_path(ffmpeg_path_bin: Option<String>) -> String {
     if let Some(bin_path) = ffmpeg_path_bin {
@@ -58,54 +156,208 @@ impl FileInfo {
 
 const CODEC_TO_IGNORE: &[&str] = &["mjpeg", "png", "gif"];
 
-async fn has_correct_codec(
+#[derive(Deserialize)]
+struct ProbedStreams {
+    streams: Vec<ProbedStream>,
+    #[serde(default)]
+    chapters: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct ProbedStream {
+    index: usize,
+    codec_name: Option<String>,
+    codec_type: Option<String>,
+    codec_tag_string: Option<String>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+}
+
+async fn probe_stream_codecs(
     ffmpeg_path_bin: Option<String>,
     file_path: &str,
-    expected_codec: &str,
-    stream_type: &str,
-) -> Result<bool> {
-    let status = Command::new(ffprobe_path(ffmpeg_path_bin))
-        .arg("-v")
-        .arg("error")
-        .arg("-select_streams")
-        .arg(stream_type)
+    stream_type: Option<&str>,
+) -> Result<ProbedStreams> {
+    let mut cmd = Command::new(ffprobe_path(ffmpeg_path_bin));
+    cmd.arg("-v").arg("error");
+    if let Some(stream_type) = stream_type {
+        cmd.arg("-select_streams").arg(stream_type);
+    }
+    let output = cmd
         .arg("-show_entries")
-        .arg("stream=codec_name")
+        .arg(if stream_type.is_some() {
+            "stream=index,codec_name:stream_tags=title,name,handler_name"
+        } else {
+            "stream=index,codec_name,codec_type,codec_tag_string:chapter=id"
+        })
         .arg("-of")
-        .arg("default=noprint_wrappers=1:nokey=1")
+        .arg("json")
         .arg(file_path)
         .output()
         .await
         .context("failed to execute ffprobe")?;
 
-    if !status.status.success() {
-        anyhow::bail!("ffprobe failed with code: {:?}", status.status.code());
+    if !output.status.success() {
+        anyhow::bail!("ffprobe failed with code: {:?}", output.status.code());
     }
-    let output = String::from_utf8_lossy(&status.stdout);
-    let list_codecs = output
-        .split("\n")
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>();
-    Ok(list_codecs
-        .iter()
-        .filter(|c| !CODEC_TO_IGNORE.contains(c))
-        .all(|c| c == &expected_codec))
+    serde_json::from_slice(&output.stdout).context("failed to parse ffprobe output")
 }
 
-async fn has_correct_video_codec(
-    ffmpeg_path_bin: Option<String>,
-    file_path: &str,
-    expected_codec: &str,
-) -> Result<bool> {
-    has_correct_codec(ffmpeg_path_bin, file_path, expected_codec, "v").await
+impl ProbedStream {
+    fn is_ignored(&self) -> bool {
+        self.codec_name
+            .as_deref()
+            .is_some_and(|codec| CODEC_TO_IGNORE.contains(&codec))
+    }
+
+    fn needs_encoding(&self, target: &TargetCodec) -> bool {
+        !self.is_ignored() && self.codec_name.as_deref() != Some(target.name)
+    }
+
+    fn tag(&self, name: &str) -> Option<&str> {
+        self.tags
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn rename_label(&self, label: &str, target: &TargetCodec) -> Option<String> {
+        rename_codec_labels(label, target, self.codec_name.as_deref().into_iter())
+    }
+
+    fn add_label_metadata(&self, cmd: &mut Command, selector: &str, target: &TargetCodec) {
+        let option = format!("-metadata:s:{selector}");
+        let title = self.tag("title");
+        let name = self.tag("name");
+        let handler = self
+            .tag("handler_name")
+            .and_then(|label| self.rename_label(label, target));
+
+        if let Some(label) = title {
+            if let Some(renamed) = self.rename_label(label, target) {
+                cmd.arg(&option).arg(format!("title={renamed}"));
+            }
+        } else if let Some(label) = name {
+            let renamed = self.rename_label(label, target);
+            cmd.arg(&option)
+                .arg(format!("title={}", renamed.as_deref().unwrap_or(label)));
+        } else if let Some(label) = &handler {
+            cmd.arg(&option).arg(format!("title={label}"));
+        }
+
+        if let Some(label) = name.and_then(|label| self.rename_label(label, target)) {
+            cmd.arg(&option).arg(format!("name={label}"));
+        }
+        if let Some(label) = handler {
+            cmd.arg(&option).arg(format!("handler_name={label}"));
+        }
+    }
 }
 
-async fn has_correct_audio_codec(
-    ffmpeg_path_bin: Option<String>,
-    file_path: &str,
-    expected_codec: &str,
-) -> Result<bool> {
-    has_correct_codec(ffmpeg_path_bin, file_path, expected_codec, "a").await
+struct MediaTracks {
+    video: Vec<ProbedStream>,
+    audio: Vec<ProbedStream>,
+}
+
+impl MediaTracks {
+    async fn probe(ffmpeg_path_bin: Option<String>, path: &str) -> Result<Self> {
+        let video = probe_stream_codecs(ffmpeg_path_bin.clone(), path, Some("V"))
+            .await?
+            .streams;
+        let audio = probe_stream_codecs(ffmpeg_path_bin, path, Some("a"))
+            .await?
+            .streams;
+        Ok(Self { video, audio })
+    }
+
+    fn groups(&self) -> [(&[ProbedStream], &TargetCodec); 2] {
+        [(&self.video, &VIDEO_CODEC), (&self.audio, &AUDIO_CODEC)]
+    }
+
+    fn needs_encoding(&self) -> bool {
+        self.groups()
+            .into_iter()
+            .any(|(tracks, target)| tracks.iter().any(|track| track.needs_encoding(target)))
+    }
+
+    fn has_stale_track_labels(&self) -> bool {
+        self.groups().into_iter().any(|(tracks, target)| {
+            tracks.iter().any(|track| {
+                track.codec_name.as_deref() == Some(target.name)
+                    && track
+                        .tags
+                        .values()
+                        .any(|label| track.rename_label(label, target).is_some())
+            })
+        })
+    }
+
+    fn output_path(&self, path: &Path) -> PathBuf {
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default();
+        let mut renamed = stem.to_owned();
+        for (tracks, target) in self.groups() {
+            let tracks = tracks.iter().filter(|track| !track.is_ignored());
+            if tracks.clone().next().is_some() {
+                let codecs = tracks.filter_map(|track| track.codec_name.as_deref());
+                if let Some(name) = rename_codec_labels(&renamed, target, codecs) {
+                    renamed = name;
+                }
+            }
+        }
+
+        path.with_file_name(format!("{renamed}.mkv"))
+    }
+}
+
+struct MatroskaOptions {
+    mov_text_subtitles: Vec<usize>,
+    chapter_tracks: Vec<usize>,
+}
+
+impl MatroskaOptions {
+    async fn probe(ffmpeg_path_bin: Option<String>, path: &str) -> Result<Self> {
+        let input = probe_stream_codecs(ffmpeg_path_bin, path, None).await?;
+        let mov_text_subtitles = input
+            .streams
+            .iter()
+            .filter(|stream| stream.codec_type.as_deref() == Some("subtitle"))
+            .enumerate()
+            .filter_map(|(index, stream)| {
+                (stream.codec_name.as_deref() == Some("mov_text")).then_some(index)
+            })
+            .collect();
+        // FFmpeg exposes MOV chapter tracks as text data after decoding their chapter markers.
+        let chapter_tracks = input
+            .streams
+            .iter()
+            .filter(|stream| {
+                !input.chapters.is_empty()
+                    && stream.codec_type.as_deref() == Some("data")
+                    && stream.codec_name.as_deref() == Some("bin_data")
+                    && stream.codec_tag_string.as_deref() == Some("text")
+            })
+            .map(|stream| stream.index)
+            .collect();
+        Ok(Self {
+            mov_text_subtitles,
+            chapter_tracks,
+        })
+    }
+
+    fn add_subtitle_encoders(&self, cmd: &mut Command) {
+        for index in &self.mov_text_subtitles {
+            cmd.arg(format!("-c:s:{index}")).arg("ass");
+        }
+    }
+
+    fn exclude_chapter_tracks(&self, cmd: &mut Command, input: usize) {
+        for index in &self.chapter_tracks {
+            cmd.arg("-map").arg(format!("-{input}:{index}"));
+        }
+    }
 }
 
 async fn has_ffmpeg_async(ffmpeg_path_bin: Option<String>) -> bool {
@@ -248,7 +500,7 @@ fn download_ffmpeg() -> Result<()> {
     Ok(())
 }
 
-fn get_video_files_uncompressed_stream(
+fn get_video_files_to_process(
     ffmpeg_path_bin: Option<String>,
     folders: Vec<String>,
 ) -> impl futures::stream::Stream<Item = FileInfo> {
@@ -269,15 +521,13 @@ fn get_video_files_uncompressed_stream(
                 })
             {
                 let input_path = path.to_str().unwrap();
-                let has_video = has_correct_video_codec(ffmpeg_path_bin.clone(), input_path, "av1")
+                let tracks = MediaTracks::probe(ffmpeg_path_bin.clone(), input_path)
                     .await
-                    .unwrap_or_else(|_| panic!("error get video info of {input_path}"));
-                let has_audio = has_correct_audio_codec(ffmpeg_path_bin.clone(), input_path, "opus")
-                    .await
-                    .unwrap_or_else(|_| panic!("error get audio info of {input_path}"));
-                if has_video && has_audio {
-                    continue;
-                } else {
+                    .unwrap_or_else(|_| panic!("error get track info of {input_path}"));
+                if tracks.needs_encoding()
+                    || tracks.has_stale_track_labels()
+                    || tracks.output_path(&path) != path
+                {
                     let metadata = std::fs::metadata(&path).unwrap();
                     yield FileInfo {
                         path: input_path.to_string(),
@@ -293,18 +543,15 @@ fn get_video_files_uncompressed_stream(
 /// Copy video and audio streams, it fix some corrupted/weird files
 async fn copy_video(
     ffmpeg_path_bin: Option<String>,
-    input_path: &str,
+    input_path: &Path,
     original_path: &str,
-    output_path: &str,
-    force: bool,
+    output_path: &Path,
+    options: &MatroskaOptions,
 ) -> Result<()> {
-    let mut cmd = Command::new(ffmpeg_path(ffmpeg_path_bin.clone()));
+    let mut cmd = Command::new(ffmpeg_path(ffmpeg_path_bin));
 
-    if force {
-        cmd.arg("-y");
-    }
-
-    cmd.arg("-i")
+    cmd.arg("-y")
+        .arg("-i")
         .arg(input_path)
         .arg("-i")
         .arg(original_path)
@@ -319,8 +566,9 @@ async fn copy_video(
         .arg("-map")
         .arg("1:t?")
         .arg("-map")
-        .arg("1:d?")
-        .arg(output_path);
+        .arg("1:d?");
+    options.exclude_chapter_tracks(&mut cmd, 1);
+    cmd.arg("-f").arg("matroska").arg(output_path);
     let status = cmd.status().await.context("error executing ffmpeg")?;
 
     if status.success() {
@@ -333,39 +581,57 @@ async fn copy_video(
 async fn compress_video(
     ffmpeg_path_bin: Option<String>,
     input_path: &str,
-    output_path: &str,
-    force: bool,
+    output_path: &Path,
+    tracks: &MediaTracks,
+    options: &MatroskaOptions,
 ) -> Result<()> {
-    let mut cmd = Command::new(ffmpeg_path(ffmpeg_path_bin.clone()));
+    let mut cmd = Command::new(ffmpeg_path(ffmpeg_path_bin));
 
-    if force {
-        cmd.arg("-y");
+    cmd.arg("-y")
+        .arg("-i")
+        .arg(input_path)
+        .arg("-c:s")
+        .arg("copy");
+    options.add_subtitle_encoders(&mut cmd);
+
+    // The output keeps the FFprobe order within each stream type.
+    for (index, stream) in tracks.video.iter().enumerate() {
+        cmd.arg(format!("-c:v:{index}"));
+        if stream.needs_encoding(&VIDEO_CODEC) {
+            cmd.arg("libsvtav1")
+                .arg(format!("-crf:v:{index}"))
+                .arg("35")
+                .arg(format!("-preset:v:{index}"))
+                .arg("6");
+        } else {
+            cmd.arg("copy");
+        }
+        if !stream.is_ignored() {
+            stream.add_label_metadata(&mut cmd, &format!("v:{index}"), &VIDEO_CODEC);
+        }
+    }
+    for (index, stream) in tracks.audio.iter().enumerate() {
+        let encoder = if stream.codec_name.as_deref() == Some(AUDIO_CODEC.name) {
+            "copy"
+        } else {
+            "libopus"
+        };
+        cmd.arg(format!("-c:a:{index}")).arg(encoder);
+        stream.add_label_metadata(&mut cmd, &format!("a:{index}"), &AUDIO_CODEC);
     }
 
-    cmd.arg("-i")
-        .arg(input_path)
-        .arg("-c:v")
-        .arg("libsvtav1")
-        .arg("-crf")
-        .arg("35")
-        .arg("-preset")
-        .arg("6")
-        .arg("-c:a")
-        .arg("opus")
-        .arg("-strict")
-        .arg("-2")
-        .arg("-c:s")
-        .arg("copy")
-        .arg("-map")
+    cmd.arg("-map")
         .arg("0")
         .arg("-map")
         .arg("-v")
         .arg("-map")
-        .arg("V")
+        .arg("0:V?")
         .arg("-map")
         .arg("-t")
         .arg("-map")
         .arg("-d")
+        .arg("-f")
+        .arg("matroska")
         .arg(output_path);
     let status = cmd.status().await.context("error executing ffmpeg")?;
 
@@ -376,35 +642,133 @@ async fn compress_video(
     }
 }
 
-async fn convert_video_file(ffmpeg_path_bin: Option<String>, file: FileInfo) -> Result<()> {
-    let mut output_path = file.path.clone();
-    let path = std::path::Path::new(&file.path);
-    let mut new_file = false;
-    if ["mp4", "webm"].contains(&path.extension().and_then(|s| s.to_str()).unwrap_or("")) {
-        output_path = format!("{}.mkv", file.path);
-        new_file = true;
+async fn remux_video_to_mkv(
+    ffmpeg_path_bin: Option<String>,
+    input_path: &str,
+    output_path: &Path,
+    tracks: &MediaTracks,
+    options: &MatroskaOptions,
+) -> Result<()> {
+    let mut cmd = Command::new(ffmpeg_path(ffmpeg_path_bin));
+    cmd.arg("-y")
+        .arg("-i")
+        .arg(input_path)
+        .arg("-map")
+        .arg("0")
+        .arg("-c")
+        .arg("copy");
+    options.exclude_chapter_tracks(&mut cmd, 0);
+    options.add_subtitle_encoders(&mut cmd);
+    for (streams, target) in tracks.groups() {
+        for stream in streams {
+            if stream.codec_name.as_deref() == Some(target.name) {
+                let removed = options
+                    .chapter_tracks
+                    .iter()
+                    .filter(|&&index| index < stream.index)
+                    .count();
+                stream.add_label_metadata(&mut cmd, &(stream.index - removed).to_string(), target);
+            }
+        }
     }
-    compress_video(
-        ffmpeg_path_bin.clone(),
-        &file.path,
-        TMP_VIDEO_FILENAME,
-        true,
-    )
-    .await?;
-    copy_video(
-        ffmpeg_path_bin.clone(),
-        TMP_VIDEO_FILENAME,
-        &file.path,
-        TMP_VIDEO_FILENAME_ALL,
-        true,
-    )
-    .await?;
-    std::fs::copy(TMP_VIDEO_FILENAME_ALL, &output_path)
-        .context("Failed to copy temporary file to output path")?;
-    std::fs::remove_file(TMP_VIDEO_FILENAME).context("Failed to remove temporary file")?;
-    std::fs::remove_file(TMP_VIDEO_FILENAME_ALL).context("Failed to remove temporary file")?;
-    if new_file {
-        std::fs::remove_file(&file.path).context("Failed to remove original file")?;
+
+    let status = cmd
+        .arg("-f")
+        .arg("matroska")
+        .arg(output_path)
+        .status()
+        .await
+        .context("error executing ffmpeg")?;
+    anyhow::ensure!(
+        status.success(),
+        "FFmpeg failed with code: {:?}",
+        status.code()
+    );
+    Ok(())
+}
+
+fn temporary_output(path: &Path) -> Result<tempfile::TempPath> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(tempfile::Builder::new()
+        .prefix(".compress-video-")
+        .suffix(".tmp")
+        .tempfile_in(directory)
+        .with_context(|| {
+            format!(
+                "failed to create a temporary file in {}",
+                directory.display()
+            )
+        })?
+        .into_temp_path())
+}
+
+fn rename_video_file(path: &Path, output_path: &Path) -> Result<()> {
+    match std::fs::hard_link(path, output_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("output file already exists: {}", output_path.display());
+        }
+        Err(_) => {
+            // Filesystems without hard links can still publish a complete copy without overwriting.
+            let temporary = temporary_output(output_path)?;
+            std::fs::copy(path, &temporary).context("failed to copy file for renaming")?;
+            temporary
+                .persist_noclobber(output_path)
+                .with_context(|| format!("failed to create {}", output_path.display()))?;
+        }
+    }
+    std::fs::remove_file(path).context("failed to remove the original file after renaming")?;
+    Ok(())
+}
+
+async fn convert_video_file(ffmpeg_path_bin: Option<String>, file: FileInfo) -> Result<()> {
+    let path = Path::new(&file.path);
+    let tracks = MediaTracks::probe(ffmpeg_path_bin.clone(), &file.path).await?;
+    let encode = tracks.needs_encoding();
+    let output_path = tracks.output_path(path);
+    let renamed = output_path != path;
+    if renamed && output_path.symlink_metadata().is_ok() {
+        anyhow::bail!("output file already exists: {}", output_path.display());
+    }
+
+    let already_mkv = path.extension().is_some_and(|ext| ext == "mkv");
+    if already_mkv && !encode && !tracks.has_stale_track_labels() {
+        if renamed {
+            rename_video_file(path, &output_path)?;
+        }
+        return Ok(());
+    }
+
+    let options = MatroskaOptions::probe(ffmpeg_path_bin.clone(), &file.path).await?;
+    let output = temporary_output(&output_path)?;
+    if encode {
+        let compressed = temporary_output(&output_path)?;
+        compress_video(
+            ffmpeg_path_bin.clone(),
+            &file.path,
+            &compressed,
+            &tracks,
+            &options,
+        )
+        .await?;
+        copy_video(ffmpeg_path_bin, &compressed, &file.path, &output, &options).await?;
+    } else {
+        remux_video_to_mkv(ffmpeg_path_bin, &file.path, &output, &tracks, &options).await?;
+    }
+
+    std::fs::set_permissions(&output, path.metadata()?.permissions())?;
+    if renamed {
+        output
+            .persist_noclobber(&output_path)
+            .with_context(|| format!("failed to create {}", output_path.display()))?;
+        std::fs::remove_file(path).context("failed to remove the original file")?;
+    } else {
+        output
+            .persist(path)
+            .with_context(|| format!("failed to replace {}", path.display()))?;
     }
     Ok(())
 }
@@ -465,18 +829,6 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         let mut initial_modal_state = ModalState::None;
-        if std::path::Path::new(TMP_VIDEO_FILENAME).exists() {
-            println!("A previous temporary file was found. Removing...");
-            std::fs::remove_file(TMP_VIDEO_FILENAME)
-                .context("Failed to remove existing temporary file")
-                .unwrap();
-        }
-        if std::path::Path::new(TMP_VIDEO_FILENAME_ALL).exists() {
-            println!("A previous temporary non-codec file was found. Removing...");
-            std::fs::remove_file(TMP_VIDEO_FILENAME_ALL)
-                .context("Failed to remove existing temporary non-codec file")
-                .unwrap();
-        }
         if !std::path::Path::new("settings.json").exists() {
             let default_settings = SettingField {
                 folders: vec![],
@@ -540,7 +892,7 @@ impl App {
                     //     self.settings.ffmpeg_path.clone(),
                     //     self.settings.folders.clone(),
                     // ),
-                    get_video_files_uncompressed_stream(
+                    get_video_files_to_process(
                         self.settings.ffmpeg_path.clone(),
                         self.settings.folders.clone(),
                     ),
@@ -851,7 +1203,7 @@ impl App {
     fn generate_confirmation_modal(end_event: Message) -> Element<'static, Message> {
         let content = container(
             column![
-                text("Are you sure you want to proceed ? (This will replace the original files)"),
+                text("Proceed? This can rename or replace the original files."),
                 row![
                     button(text("OK")).on_press(end_event),
                     button(text("Cancel"))
@@ -919,7 +1271,7 @@ impl App {
         if let Some(error_message) = &self.error_message {
             let content = container(
                 column![
-                    text("An error occurred with FFmpeg or FFprobe."),
+                    text("An error occurred while processing the file."),
                     text(error_message.clone()),
                     button("Close").on_press(Message::HideModal)
                 ]
@@ -964,19 +1316,18 @@ impl App {
                 text("Welcome to Video Compressor!").size(24),
                 vertical_space().height(10),
                 text("Usage Notes").size(20),
-                text("• It will replace original file with mkv file in all cases, this file can be read with VLC but some players can have trouble."),
+                text("• Processed files are saved as MKV."),
                 text("• It should conserve most of the quality."),
                 text("• It will also keep subtitles and other audio tracks and chapters."),
                 vertical_space().height(10),
                 text("How It Works").size(20),
                 text("1. The application scans specified folders set in settings recursively for .mkv, .mp4, and .webm files"),
                 text("2. It checks if videos already have AV1 video and Opus audio codecs"),
-                text("3. Files without the correct codecs are listed for compression"),
+                text("3. Files that need MKV output, encoding, or updated codec labels are listed"),
                 text("4. During conversion:"),
                 text("   • A temporary file is created during compression"),
                 text("   • The file is then copied to ensure integrity"),
-                text("   • For .mp4 and .webm files, a new .mkv file is created"),
-                text("   • Original files are replaced (for .mkv) or removed (for .mp4/.webm)"),
+                text("   • Filename and track codec labels are updated to match"),
                 vertical_space().height(10),
                 button("Got it!").on_press(Message::HideModal)
             ]
@@ -996,7 +1347,7 @@ impl App {
                     button("Refresh").on_press(Message::Refresh),
                     button("Settings").on_press(Message::ShowSettingsModal),
                     text(format!(
-                        "Files not compressed: {}",
+                        "Files to process: {}",
                         self.files_not_compressed.len()
                     )),
                     checkbox("Limit conversions", self.limit).on_toggle(Message::SetLimit),
